@@ -42,6 +42,10 @@
 static void            *s_vad_self    = NULL;
 static TKL_VAD_STATUS_T s_vad_status  = TKL_VAD_STATUS_NONE;
 static BOOL_T           s_vad_started = FALSE;
+static BOOL_T           s_vad_inited  = FALSE;
+static BOOL_T           s_vad_rebuild = FALSE;
+static BOOL_T           s_vad_thd_set = FALSE;
+static float            s_vad_energy_thd;
 static uint32_t         s_vad_speech_min_ms = TKL_VAD_SPEECH_MIN_MS;
 static uint32_t         s_vad_noise_min_ms  = TKL_VAD_NOISE_MIN_MS;
 static uint32_t         s_vad_speech_ms     = 0; /* consecutive speech frames */
@@ -50,6 +54,25 @@ static uint32_t         s_vad_silence_ms    = 0; /* consecutive non-speech frame
 /***********************************************************
 ***********************function define**********************
 ***********************************************************/
+static OPERATE_RET __tkl_vad_create(void)
+{
+    audio_subsys_fsmn_vad_config_t cfg;
+
+    audio_subsys_fsmn_vad_config_default(&cfg);
+    if (audio_subsys_fsmn_vad_create(&s_vad_self, &cfg) != 0) {
+        s_vad_self = NULL;
+        tkl_log_output("tkl_vad: fsmn_vad create failed\r\n");
+        return OPRT_MALLOC_FAILED;
+    }
+
+    if (s_vad_thd_set &&
+        audio_subsys_fsmn_vad_ioctl(s_vad_self, AUDIO_SUBSYS_VAD_SET_ENERGY_THRESHOLD, &s_vad_energy_thd) != 0) {
+        tkl_log_output("tkl_vad: energy threshold %d dBFS rejected\r\n", (int)s_vad_energy_thd);
+    }
+
+    return OPRT_OK;
+}
+
 OPERATE_RET tkl_vad_set_threshold(TKL_AUDIO_VAD_THRESHOLD_E level)
 {
     float energy_thd;
@@ -78,13 +101,14 @@ OPERATE_RET tkl_vad_set_threshold(TKL_AUDIO_VAD_THRESHOLD_E level)
         return OPRT_COM_ERROR;
     }
 
+    s_vad_energy_thd = energy_thd;
+    s_vad_thd_set    = TRUE;
+
     return OPRT_OK;
 }
 
 OPERATE_RET tkl_vad_init(TKL_VAD_CONFIG_T *config)
 {
-    audio_subsys_fsmn_vad_config_t cfg;
-
     if (config == NULL) {
         return OPRT_INVALID_PARM;
     }
@@ -113,18 +137,18 @@ OPERATE_RET tkl_vad_init(TKL_VAD_CONFIG_T *config)
 
     if (s_vad_self) {
         s_vad_started = TRUE;
+        s_vad_inited  = TRUE;
         return OPRT_OK;
     }
 
-    audio_subsys_fsmn_vad_config_default(&cfg);
-    if (audio_subsys_fsmn_vad_create(&s_vad_self, &cfg) != 0) {
-        s_vad_self = NULL;
-        tkl_log_output("tkl_vad: fsmn_vad create failed\r\n");
+    if (__tkl_vad_create() != OPRT_OK) {
         return OPRT_MALLOC_FAILED;
     }
 
     s_vad_status  = TKL_VAD_STATUS_NONE;
     s_vad_started = TRUE;
+    s_vad_inited  = TRUE;
+    s_vad_rebuild = FALSE;
 
     return OPRT_OK;
 }
@@ -133,6 +157,13 @@ OPERATE_RET tkl_vad_feed(uint8_t *data, uint32_t len)
 {
     audio_subsys_vad_result_t result;
     int                       rc;
+
+    if (s_vad_rebuild) {
+        s_vad_rebuild = FALSE;
+        if (s_vad_self == NULL && __tkl_vad_create() != OPRT_OK) {
+            return OPRT_COM_ERROR;
+        }
+    }
 
     if (s_vad_self == NULL || data == NULL) {
         return OPRT_RESOURCE_NOT_READY;
@@ -200,6 +231,10 @@ OPERATE_RET tkl_vad_start(void)
     s_vad_silence_ms = 0;
     s_vad_started    = TRUE;
 
+    if (s_vad_inited && (s_vad_self == NULL)) {
+        s_vad_rebuild = TRUE;
+    }
+
     return OPRT_OK;
 }
 
@@ -221,6 +256,8 @@ OPERATE_RET tkl_vad_deinit(void)
 
     s_vad_status  = TKL_VAD_STATUS_NONE;
     s_vad_started = FALSE;
+    s_vad_inited  = FALSE;
+    s_vad_rebuild = FALSE;
 
     return OPRT_OK;
 }
